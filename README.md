@@ -6,6 +6,11 @@ AI辅助半月报4篇论文精读。目标任务：
 ## 适用环境
 Linux。Claude Code CLI下调用DS的API，需要按DS官网的教程配置环境变量（.bashrc里面export）
 
+环境配置：
+```bash
+pip install -r requirements.txt
+```
+
 ## 项目文件结构
 请根据如下结构构建项目：
 ```
