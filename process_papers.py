@@ -20,7 +20,7 @@ INPUT_DIR = Path("/home/obliv/Projects/Tian/Paper/output/original_texts")
 OUTPUT_DIR = Path("/home/obliv/Projects/Tian/Paper/output/md_files")
 
 # Delay between starting concurrent API calls to avoid rate limiting
-STAGGER_DELAY = 5  # seconds
+STAGGER_DELAY = 3  # seconds
 
 def log(msg: str):
     print(msg, flush=True)
@@ -28,13 +28,30 @@ def log(msg: str):
 
 PROMPT_TEMPLATE = """你是一位资深学术研究者，正在为组会半月报撰写论文精读笔记。读者是该研究者的导师，内
           +容最终用于 PPT 展示。请保持语言严谨、简洁、克制——减少不必要的修饰词和语气词，以关键信息密度优先。
-请在具体分析文章前，先进行文献检索，找到在它之前发表的、与之最相关的两篇文献。为当前文献定性（开创性工作/改进型工作/应用型工作），并根据定性结果调整你的回答重点和内容。
-比如如果是开创性工作，则着重分析它的创新点和突破；如果是改进型工作，则着重分析它相比于前人工作的改进之处和优势，以及他是怎么在写作时绕开创新点不足的问题的（通过主动避开谈什么？主动强调什么？堆工作量？）；如果是应用型工作，则着重分析它的应用场景、性能和实际价值。
+
+请在具体分析文章前，先进行文献检索，找到在它之前发表的、与之最相关的两篇文献，分别对于每篇找到的文献，用一句简短、精炼、准确的话概括它的核心贡献和与该文章的关系（后面在“创新点”问题中再详细展开）。
+中文完成后，另起一行 `**English Translation**` 输出该小部分的英文翻译。
+
+---
+## 问题零：背景知识
+
+如果我是一位研究方向跟本篇论文研究方向不同的读者，想要学习这篇文章核心创新点涉及到的部分。请给出一些跟核心创新点强相关的可能需要的基本背景知识。
+
+输出格式示例：
+Machine Unlearning（尤其是参数高效/局部更新类方法）建立在“知识在LLM中是如何存储和定位的”这一理论基础之上。
+- 核心概念：
+  - FFN作为Key-Value存储器（Key-Value Memories）：理解为什么大家喜欢去FFN里找事实知识[2][5]。
+- 必读奠基论文：
+  - Transformer Feed-Forward Layers Are Key-Value Memories (EMNLP 2021) —— 奠定了将FFN视为记忆体的理论。
+  - Locating and Editing Factual Associations in GPT (ROME, NeurIPS 2022) —— 经典的模型编辑（Model Editing）工作，展示了如何精确定位和重写特定事实。
+  - MEMIT (Meng et al., 2023) —— ROME的多样本升级版。
+问题零不用输出英文翻译
 ---
 
 ## 问题一：文章结构与翻译
 
-请将该篇文章的标题作为一级标题，将摘要和各个大标题作为二级标题，将小标题作为三级标题，将小标题下每一部分内容作为四级标题，以markdown语言输出中文翻译。**去掉致谢（Acknowledgments/Acknowledgements）和参考文献（References/Bibliography）部分。**
+请将该篇文章的标题作为一级标题，将摘要和各个大标题作为二级标题，将小标题作为三级标题，将小标题下每一部分内容作为四级标题，
+以markdown语言输出中文翻译。**去掉致谢（Acknowledgments/Acknowledgements）和参考文献（References/Bibliography）部分。**
 
 格式要求：
 - 一级标题用 `#`
@@ -55,11 +72,19 @@ PROMPT_TEMPLATE = """你是一位资深学术研究者，正在为组会半月�
 分两部分输出：
 
 **第一部分：框架概览**
-一句话概括本文核心贡献  
+一句话概括本文核心内容
 简述文章展开逻辑：分哪几部分、各部分关系、重点要看的部分在哪
 
+输出结构示例：
+- 核心贡献：提出并验证了一种“电路-电化学耦合”设计策略，通过构建全弹性体三层架构（SIRES），在本征可拉伸体系中主动补偿应变对电化学信号的干扰，实现了在大形变下对多模态分子信号的定量、高保真读取。
+- 引言：指向当前可穿戴无声言语系统的三大临床转化瓶颈（患者验证缺失、交互碎片化、表达机械无情感）
+- 结果：系统硬件设计、核心的Token级语音解码范式、基于脉搏的情绪状态解码、作为智能核心的LLM代理框架，最后通过性能指标和用户满意度验证系统有效性
+- 讨论：系统优势与未来方向。
+- 重点需关注部分：Token级语音解码和LLM代理。前者是系统实现连续交互的技术基石，后者是弥补硬件局限、提升用户体验的智能化包装核心。
+**注意**：根据文章实际展开方式来列bullet points，以上只是示例输出的结构而非输出的内容。
+
 **第二部分：核心内容详述**
-围绕这些重点要卡部分的**的图**展开详述，详细介绍这些部分的主要内容，即怎么通过图来看懂文章。
+围绕这些重点部分的**图**展开详述，详细介绍这些部分的主要内容，即怎么通过图来看懂文章。
 注：不要大图中的每一个小图都讲，而是只拿出少数几个（1-3个）最最重要的小图出来讲，其他可以带过或直接不说。
 注意：PDF 图片未被提取，请基于正文中对图表的描述文字和图注进行分析
 
@@ -93,6 +118,19 @@ Method 中哪些思路、技巧或实验设计值得学习（成熟可直接搬�
 基于本文，可延伸的研究方向或可迁移到其他场景的思路。
 
 中文完成后，另起一行 `**English Translation**` 输出该部分的英文翻译。
+---
+
+## 问题五：审稿人视角评判
+
+从审稿人的角度来审这篇文章，可以从哪两个最主要的维度对文章提出质疑或指出其潜在的局限性？
+
+输出结构示例：
+**（1）对遗忘安全性/稳健性（Robustness against Recovery）的质疑**
+- 潜在问题： 机器遗忘的一大核心安全指标是“抗恢复性”。由于NeuMuter并没有真正擦除（Erase）模型权重中的任何数值，而仅仅是通过一个掩码去“软调节（Scale Down）”输出激活值，这种被抑制的记忆是否真的消失了？
+- 审稿人问题： 如果攻击者（或用户）在使用该模型时，对其进行微小的低成本微调（例如LoRA微调几个Step），或者使用特定的越狱提示词（Jailbreak Prompts），这些被“静音”的神经元是否很容易被重新激活，从而重新吐出敏感数据？论文在这方面的稳健性评估稍显薄弱。
+**（2）对启发式阈值（ϵ）选择的敏感度问题**
+- 潜在问题： 论文在识别出哪些神经元需要被修改时，使用了一个启发式（Heuristic）的能量积累阈值 ϵ（将所有掩码排序，按绝对值从小到大累加，直到累加能量不超过总能量的5%作为阈值）。
+- 审稿人问题： 5%这个阈值在不同规模的模型（125M到7B甚至更大）、不同的遗忘样本量下是否足够稳健？论文缺少关于这个能量比例（例如从1%到20%变化时）对遗忘效果和下游任务性能影响的详尽消融实验（Sensitivity Analysis）。
 ---
 
 以下是论文的完整文本：
@@ -144,9 +182,6 @@ async def call_api(client: AsyncAnthropic, paper_text: str, max_retries: int = 3
 
 async def process_paper(txt_path: Path, start_delay: float = 0) -> None:
     """Process a single paper. Called from an asyncio task."""
-    if start_delay > 0:
-        await asyncio.sleep(start_delay)
-
     paper_name = txt_path.stem
     md_path = OUTPUT_DIR / f"{paper_name}.md"
 
@@ -154,6 +189,9 @@ async def process_paper(txt_path: Path, start_delay: float = 0) -> None:
     if md_path.exists() and md_path.stat().st_size > 1000:
         log(f"[{paper_name}] Already processed, skipping.")
         return
+
+    if start_delay > 0:
+        await asyncio.sleep(start_delay)
 
     log(f"[{paper_name}] Loading text...")
     paper_text = load_extracted_text(txt_path)
@@ -202,13 +240,25 @@ async def main_async():
         print(f"No .txt files found in {INPUT_DIR}")
         sys.exit(1)
 
-    print(f"Found {len(txt_files)} papers to process:\n")
+    files_to_process = []
     for f in txt_files:
+        md_path = OUTPUT_DIR / f"{f.stem}.md"
+        if md_path.exists() and md_path.stat().st_size > 1000:
+            print(f"[{f.stem}] Already processed, skipping.")
+            continue
+        files_to_process.append(f)
+        
+    if not files_to_process:
+        print("No new papers to process.")
+        sys.exit(0)
+
+    print(f"\\nFound {len(files_to_process)} papers to process:\\n")
+    for f in files_to_process:
         print(f"  - {f.name}")
     print()
 
     tasks = []
-    for i, txt_path in enumerate(txt_files):
+    for i, txt_path in enumerate(files_to_process):
         delay = i * STAGGER_DELAY
         task = asyncio.create_task(process_paper(txt_path, delay), name=txt_path.stem)
         tasks.append(task)
