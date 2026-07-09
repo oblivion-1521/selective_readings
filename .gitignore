@@ -1,0 +1,24 @@
+CLAUDE.md
+
+# 数据目录 — 不上传 PDF 论文和提取/生成结果
+papers/
+output/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# 错误日志
+*.error.txt
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

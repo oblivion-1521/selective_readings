@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
 一键提取 papers/ 下的 PDF 为纯文本，输出到 output/original_texts/
+
+使用 pymupdf (fitz) 替代 PyPDF2，对双栏 LaTeX 论文的文本顺序处理更好。
 """
 
-import os
 from pathlib import Path
 
-from PyPDF2 import PdfReader
+import fitz  # pymupdf
 
 ROOT = Path(__file__).resolve().parent
 PAPERS_DIR = ROOT / "papers"
@@ -14,12 +15,13 @@ OUTPUT_DIR = ROOT / "output" / "original_texts"
 
 
 def extract_text(pdf_path: Path) -> str:
-    reader = PdfReader(str(pdf_path))
+    doc = fitz.open(str(pdf_path))
     pages = []
-    for i, page in enumerate(reader.pages):
-        text = page.extract_text()
+    for i, page in enumerate(doc):
+        text = page.get_text()
         if text:
             pages.append(f"--- Page {i + 1} ---\n{text}")
+    doc.close()
     return "\n\n".join(pages)
 
 
@@ -37,7 +39,6 @@ def main():
         stem = pdf_path.stem  # filename without .pdf
         txt_path = OUTPUT_DIR / f"{stem}.txt"
         if txt_path.exists():
-            print(f"[{stem}] Skipped (already extracted)")
             continue
         
         print(f"[{stem}] Extracting...", end=" ", flush=True)
