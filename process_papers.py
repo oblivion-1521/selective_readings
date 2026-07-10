@@ -236,8 +236,9 @@ async def process_paper(
         try:
             result2 = await call_api(client, prompt2)
             log(f"[{paper_name}] Call 2 done ({len(result2)} chars)")
-
+            # 不同任务之间多空几行，视觉上易于分辨
             with open(md_path, "a", encoding="utf-8") as f:
+                f.write("\n\n\n\n\n\n\n")
                 f.write("\n\n---\n\n")
                 f.write(result2)
             log(f"[{paper_name}] Saved to {md_path.name}")
