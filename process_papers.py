@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
 """
 Concurrently call the Anthropic-compatible API to process academic papers.
-For each paper, answers 4 questions and writes results to output/*.md
+Now uses a 2-call pipeline per paper:
+  Call 1: 问题一 (article structure & Chinese translation) → write to .md
+  Call 2: 前置任务 + 问题二~五 (analysis & critique)      → append to .md
 
 核心流程：
   1. 读取 output/original_texts/ 下的 .txt 文件（由 extract_pdfs.py 从 PDF 提取）
-  2. 将论文文本填入 PROMPT_TEMPLATE，构造一个包含6个问题的完整 prompt
-  3. 通过 AsyncAnthropic 客户端异步调用 DeepSeek API（Anthropic 兼容端点）
-  4. 过滤掉 thinking 块（模型内部推理），只保留文本输出
-  5. 将结果写入 output/md_files/ 下的 .md 文件
+  2. 通过 prompts.py 构造两次独立的 prompt
+  3. 两次 API 调用之间间隔 INTER_CALL_DELAY 秒
+  4. Call 1 结果写入 .md 文件（覆盖），Call 2 结果增量追加
+  5. 过滤掉 thinking 块（模型内部推理），只保留文本输出
 
 关键设计点：
   - 异步并发：多篇论文通过 asyncio.create_task 并发处理，而非串行等待
   - 错峰启动：每篇论文间隔 STAGGER_DELAY 秒启动，避免同时触发 rate limit
-  - 断点续跑：已生成的 .md 文件（>1000字节）自动跳过
+  - 断点续跑：已生成且包含两次调用结果（含 "问题二" 标记）的 .md 文件自动跳过
   - Ctrl+C 安全取消：捕获 CancelledError，取消所有进行中的 API 请求，停止计费
+  - --trans 选项：控制是否输出英文翻译（默认不输出，减少 token 消耗）
 """
 
 import os
 import sys
 import asyncio
+import argparse
 from pathlib import Path
 
 from anthropic import AsyncAnthropic
+
+from prompts import build_call1_prompt, build_call2_prompt
 
 # ── API 配置 ──────────────────────────────────────────────────────────
 # DeepSeek 提供了 Anthropic 兼容端点，因此可以直接使用 Anthropic Python SDK
@@ -41,142 +47,30 @@ OUTPUT_DIR = SCRIPT_DIR / "output" / "md_files"         # 最终中文报告输�
 # 错峰延迟：每篇论文启动间隔，防止多篇论文同时发起请求触发 rate limit
 STAGGER_DELAY = 3  # seconds
 
+# 同一篇论文两次 API 调用之间的间隔
+INTER_CALL_DELAY = 5  # seconds
+
+
 def log(msg: str):
     """带 flush 的打印，确保在异步环境中即时输出到终端"""
     print(msg, flush=True)
 
 
-# ── Prompt 模板 ────────────────────────────────────────────────────────
-# 整段 prompt 分为 6 个问题（问题零到问题五），覆盖论文精读的各个维度：
-#   问题零：背景知识（帮助非本方向的读者快速入门核心概念）
-#   问题一：文章结构与翻译（标题、摘要、各章节的中文翻译）
-#   问题二：文章主要内容（框架概览 + 核心图表解读）
-#   问题三：核心创新点（为什么能发顶刊，与前人工作的本质区别）
-#   问题四：收获与启发（引言分析、方法借鉴、思路拓展）
-#   问题五：审稿人视角评判（从两个维度提出质疑或局限性）
-# 部分问题要求输出英文翻译（**English Translation**），方便制作双语 PPT
-#
-# 末尾的 {paper_text} 会被实际论文文本替换，形成单条 user message 发送给 API
-PROMPT_TEMPLATE = """你是一位资深学术研究者，正在为组会半月报撰写论文精读笔记。读者是该研究者的导师，内
-          容最终用于 PPT 展示。请保持语言严谨、简洁、克制——减少不必要的修饰词和语气词，以关键信息密度优先。
----
-## 前置任务：相关文献定位
-请在具体分析文章前，先根据这篇文章中提到的文献进行文献检索，找到在它之前发表的、与之最相关的两篇文献，分别对于每篇找到的文献，用一句简短、精炼、准确的话概括它的核心贡献和与该文章的关系（后面在"创新点"问题中再详细展开）。
-对于这个任务，由于你没有联网搜索功能，所以我希望你是从文章的引用中挑选文章，而不是自己幻觉生成。
+def _is_md_complete(md_path: Path) -> bool:
+    """检查 .md 文件是否包含两次 API 调用的完整结果。
 
-如果这是一篇AI会议，则正常完成上述工作，
-但如果这是一篇Nature/Science这种正刊/子刊，则不要被文章的abstract/introduction中claim的背景带着走，
-而是要搜索自己的训练的知识库/你自己理解的当前的实际论文发布情况或当下该研究方向的发展动态，对论文同样的应用目前的背景形成自己的看法之后，
-去自己思考能达到同样目的的其他应用方法之前做得到底怎么样、不同方法机理之间的对比，以及它们分别在应用上、它们的demo达到了一个什么样的程度。
-并核实这篇文章的introduction中claim的研究背景是否和真实情况相符，是否有故意遗漏一些背景来凸显当前工作的创新性。
-
-中文完成后，另起一行 `**English Translation**` 输出该小部分的英文翻译。
-
----
-## 问题零：背景知识  (该问题不用输出英文翻译)
-
-如果我是一位研究方向跟本篇论文研究方向不同的读者，想要学习这篇文章核心创新点涉及到的部分。请给出一些跟核心创新点强相关的可能需要的基本背景知识。
-
-输出结构示例：
-Machine Unlearning（尤其是参数高效/局部更新类方法）建立在"知识在LLM中是如何存储和定位的"这一理论基础之上。
-- 核心概念：
-  - FFN作为Key-Value存储器（Key-Value Memories）：理解为什么大家喜欢去FFN里找事实知识[2][5]。
-- 必读奠基论文：
-  - Transformer Feed-Forward Layers Are Key-Value Memories (EMNLP 2021) —— 奠定了将FFN视为记忆体的理论。
-  - Locating and Editing Factual Associations in GPT (ROME, NeurIPS 2022) —— 经典的模型编辑（Model Editing）工作，展示了如何精确定位和重写特定事实。
-  - MEMIT (Meng et al., 2023) —— ROME的多样本升级版。
-
----
-
-## 问题一：文章结构与翻译
-
-请将该篇文章的标题作为一级标题，将摘要和各个大标题作为二级标题，将小标题作为三级标题，将小标题下每一部分内容作为四级标题，
-以markdown语言输出中文翻译。**去掉致谢（Acknowledgments/Acknowledgements）和参考文献（References/Bibliography）部分。**
-
-格式要求：
-- 一级标题用 `#`
-- 二级标题用 `##`
-- 三级标题用 `###`
-- 四级标题用 `####`
-- 在四级标题下用段落文字翻译该部分的核心内容.只翻译最核心的部分即可，不核心的部分不译，只保留标题即可。
-
----
-
-## 问题二：文章主要内容
-
-- 先输出第一部分，用于搭建文章的框架（先一句话概括这篇文章在讲什么，再简述文章是怎么展开的，分成了哪几个部分，哪些是重点要看的）
-- 再输出第二部分：再围绕这些重点要看的部分的图，详细介绍这些部分的主要内容，即怎么通过图来看懂文章。
-不要大图中的每一个小图都讲，而是只拿出少数几个（1-3个）最最重要的小图出来讲，其他可以带过或直接不说。
-中文完成后，另起一行 `**English Translation**` 输出该部分的英文翻译。
-
-分两部分输出：
-
-**第一部分：框架概览**
-一句话概括本文核心内容
-简述文章展开逻辑：分哪几部分、各部分关系、重点要看的部分在哪
-
-输出结构示例：
-- 核心贡献：提出并验证了一种"电路-电化学耦合"设计策略，通过构建全弹性体三层架构（SIRES），在本征可拉伸体系中主动补偿应变对电化学信号的干扰，实现了在大形变下对多模态分子信号的定量、高保真读取。
-- 引言：指向当前可穿戴无声言语系统的三大临床转化瓶颈（患者验证缺失、交互碎片化、表达机械无情感）
-- 结果：系统硬件设计、核心的Token级语音解码范式、基于脉搏的情绪状态解码、作为智能核心的LLM代理框架，最后通过性能指标和用户满意度验证系统有效性
-- 讨论：系统优势与未来方向。
-- 重点需关注部分：Token级语音解码和LLM代理。前者是系统实现连续交互的技术基石，后者是弥补硬件局限、提升用户体验的智能化包装核心。
-**注意**：根据文章实际展开方式来列bullet points，以上只是示例输出的结构而非输出的内容。
-
-**第二部分：核心内容详述**
-围绕这些重点部分的**图**展开详述，详细介绍这些部分的主要内容，即怎么通过图来看懂文章。
-注：不要大图中的每一个小图都讲，而是只拿出少数几个（1-3个）最最重要的小图出来讲，其他可以带过或直接不说。
-注意：PDF 图片未被提取，请基于正文中对图表的描述文字和图注进行分析
-
-中文完成后，另起一行 `**English Translation**` 输出该部分的英文翻译。
----
-
-## 问题三：文章的核心创新点
-
-不要简单罗列创新点。核心问题：为什么这篇文章能发顶刊/子刊，而别的类似文章就不行？
-依次回答：
-1. 前人工作做到了什么程度（天花板在哪）
-2. 本文突破的性质（范式突破 / 方法创新 / 工程极限推进 / 工作量堆砌）
-3. 若为延续性工作，判断其实质性贡献与策略性包装各自的占比
-
-中文完成后，另起一行 `**English Translation**` 输出该部分的英文翻译。
----
-
-## 问题四：收获与启发
-
-请从以下几个方面进行分析：
-
-#### 4.1 引言分析
-从 Introduction 中截取 1–2 段写得特别出色的论证（每段不宜长），
-分析其写作逻辑和论证方式。若为延续性工作，额外分析作者如何通过叙事策略绕开创新点重合问题，构建自己的贡献主张。
-
-#### 4.2 方法借鉴
-Method 中哪些思路、技巧或实验设计值得学习（成熟可直接搬运借鉴，或别出心裁均可）。
-总的架构上（行文展开和文章工作内容选择）有哪些值得借鉴的地方
-
-#### 4.3 思路拓展
-基于本文，可延伸的研究方向或可迁移到其他场景的思路。
-
-中文完成后，另起一行 `**English Translation**` 输出该部分的英文翻译。
----
-
-## 问题五：审稿人视角评判
-
-从审稿人的角度来审这篇文章，可以从哪两个最主要的维度对文章提出质疑或指出其潜在的局限性？
-
-输出结构示例：
-**（1）对遗忘安全性/稳健性（Robustness against Recovery）的质疑**
-- 潜在问题： 机器遗忘的一大核心安全指标是"抗恢复性"。由于NeuMuter并没有真正擦除（Erase）模型权重中的任何数值，而仅仅是通过一个掩码去"软调节（Scale Down）"输出激活值，这种被抑制的记忆是否真的消失了？
-- 审稿人问题： 如果攻击者（或用户）在使用该模型时，对其进行微小的低成本微调（例如LoRA微调几个Step），或者使用特定的越狱提示词（Jailbreak Prompts），这些被"静音"的神经元是否很容易被重新激活，从而重新吐出敏感数据？论文在这方面的稳健性评估稍显薄弱。
-**（2）对启发式阈值（ϵ）选择的敏感度问题**
-- 潜在问题： 论文在识别出哪些神经元需要被修改时，使用了一个启发式（Heuristic）的能量积累阈值 ϵ（将所有掩码排序，按绝对值从小到大累加，直到累加能量不超过总能量的5%作为阈值）。
-- 审稿人问题： 5%这个阈值在不同规模的模型（125M到7B甚至更大）、不同的遗忘样本量下是否足够稳健？论文缺少关于这个能量比例（例如从1%到20%变化时）对遗忘效果和下游任务性能影响的详尽消融实验（Sensitivity Analysis）。
----
-
-以下是论文的完整文本：
-
-{paper_text}
-"""
+    判断依据：文件存在且包含 "问题二" 标记（该标记仅出现在 Call 2 的输出中）。
+    若仅有 Call 1 的结果（问题一），则视为不完整，需重新处理。
+    """
+    if not md_path.exists():
+        return False
+    if md_path.stat().st_size <= 1000:
+        return False
+    try:
+        content = md_path.read_text(encoding="utf-8")
+        return "问题二" in content
+    except Exception:
+        return False
 
 
 def load_extracted_text(txt_path: Path) -> str:
@@ -185,13 +79,13 @@ def load_extracted_text(txt_path: Path) -> str:
         return f.read()
 
 
-async def call_api(client: AsyncAnthropic, paper_text: str, max_retries: int = 3) -> str:
+async def call_api(client: AsyncAnthropic, prompt: str, max_retries: int = 3) -> str:
     """
     调用 DeepSeek API（通过 Anthropic 兼容端点）生成论文精读报告。
 
     参数：
-        client:  已初始化的 AsyncAnthropic 客户端实例
-        paper_text:  论文全文（纯文本）
+        client:     已初始化的 AsyncAnthropic 客户端实例
+        prompt:     已构造好的完整 prompt 字符串（由 prompts.py 的 builder 函数生成）
         max_retries: 失败重试次数，默认 3 次
 
     返回：
@@ -199,23 +93,19 @@ async def call_api(client: AsyncAnthropic, paper_text: str, max_retries: int = 3
 
     关键机制：
         1. thinking="enabled"  → 启用链式推理（CoT），模型会先"思考"再输出
-        2. output_config.effort="max" → DeepSeek 专用参数，控制思考深度为最大
-           （注意：Anthropic 原生的 thinking.budget_tokens 被 DeepSeek 忽略）
+        2. output_config.effort="max" → 控制思考深度为最大
         3. max_tokens=384000 → 最大输出长度，防止长报告被截断
         4. 失败指数退避重试：30s / 60s / 90s 逐次递增等待
     """
-    # 将论文文本填入 prompt 模板，构造完整的用户消息
-    prompt = PROMPT_TEMPLATE.format(paper_text=paper_text)
-
     for attempt in range(max_retries):
         try:
             # ── 核心 API 调用 ─────────────────────────────────────────
-            # 使用 Anthropic SDK 的 Messages API（单轮对话）
-            # SDK 内部会将此调用转换为 HTTP POST 到 BASE_URL/v1/messages
-            response = await client.messages.create(
+            # 使用流式 API（stream）而非 create()，因为非流式有 10 分钟超时限制
+            # 论文翻译和分析任务通常需要 >10 分钟，必须用流式避免超时
+            async with client.messages.stream(
                 model=MODEL,                # 模型标识，如 deepseek-v4-pro[1m]
                 max_tokens=384000,          # 最大输出 token 数（该模型上限为 384K）
-                temperature=0.3,            # 低温度保证输出稳定、可复现
+                temperature=0.3,            # thinking 模式下 DeepSeek 会忽略此参数，但保留以兼容
                 thinking={
                     "type": "enabled",      # 启用思考模式
                     "budget_tokens": 32768, # 思考预算（DeepSeek 实际忽略此字段，但保留以兼容）
@@ -229,14 +119,15 @@ async def call_api(client: AsyncAnthropic, paper_text: str, max_retries: int = 3
                         "content": prompt,   # 包含完整 prompt 模板 + 论文全文的单条消息
                     }
                 ],
-            )
+            ) as stream:
+                final_message = await stream.get_final_message()
 
             # ── 响应处理 ─────────────────────────────────────────────
-            # response.content 是一个 ContentBlock 列表，包含两类 block：
+            # final_message.content 是一个 ContentBlock 列表，包含两类 block：
             #   - type="thinking"  → 模型的内部推理过程（不可见文本，仅消耗 token）
             #   - type="text"      → 模型的实际输出（我们要的内容）
             # 这里只收集 text 块，跳过 thinking 块
-            content_blocks = response.content
+            content_blocks = final_message.content
             result = ""
             thinking_tokens = 0
             for block in content_blocks:
@@ -263,24 +154,32 @@ async def call_api(client: AsyncAnthropic, paper_text: str, max_retries: int = 3
     raise RuntimeError(f"All {max_retries} attempts failed")
 
 
-async def process_paper(txt_path: Path, start_delay: float = 0) -> None:
+async def process_paper(
+    txt_path: Path,
+    start_delay: float = 0,
+    include_translation: bool = False,
+) -> None:
     """
-    处理单篇论文的完整流程（异步协程）。
+    处理单篇论文的完整流程（异步协程）—— 两次 API 调用流水线。
 
     流程：
-        1. 检查是否已有已生成的 .md 文件 → 有则跳过（断点续跑）
+        1. 检查是否已有完整 .md 文件 → 有则跳过（断点续跑）
         2. 等待 start_delay 秒（错峰启动，避免 rate limit）
-        3. 读取 .txt 文件 → 截断超长文本 → 调用 API → 写入 .md 文件
+        3. 读取 .txt 文件 → 截断超长文本
+        4. Call 1: 问题一（结构与翻译）→ 写入 .md（覆盖模式）
+        5. 等待 INTER_CALL_DELAY 秒
+        6. Call 2: 前置任务 + 问题二~五 → 追加到 .md（追加模式）
 
     参数：
-        txt_path:    纯文本文件路径
-        start_delay: 启动前等待秒数（用于实现错峰）
+        txt_path:           纯文本文件路径
+        start_delay:        启动前等待秒数（用于实现错峰）
+        include_translation: 是否在 Call 2 中输出英文翻译
     """
     paper_name = txt_path.stem
     md_path = OUTPUT_DIR / f"{paper_name}.md"
 
-    # 断点续跑：已生成且内容 > 1000 字节的跳过
-    if md_path.exists() and md_path.stat().st_size > 1000:
+    # 断点续跑：已完整生成的跳过（含 "问题二" 标记 = 两次调用都完成）
+    if _is_md_complete(md_path):
         return
 
     # 错峰延迟：不同论文的协程在不同时间点启动，避免同时冲击 API
@@ -304,35 +203,67 @@ async def process_paper(txt_path: Path, start_delay: float = 0) -> None:
         base_url=BASE_URL,
         api_key=API_KEY,
     ) as client:
-        log(f"[{paper_name}] Calling API ({len(paper_text)} chars)...")
+        # ── Call 1: 问题一（文章结构与翻译）──────────────────────────
+        prompt1 = build_call1_prompt(paper_text)
+        log(f"[{paper_name}] Call 1/2: 问题一 (structure & translation)...")
         try:
-            result = await call_api(client, paper_text)
-            log(f"[{paper_name}] Got response ({len(result)} chars)")
+            result1 = await call_api(client, prompt1)
+            log(f"[{paper_name}] Call 1 done ({len(result1)} chars)")
 
             with open(md_path, "w", encoding="utf-8") as f:
-                f.write(result)
-            log(f"[{paper_name}] Saved to {md_path.name}")
+                f.write(result1)
 
         except asyncio.CancelledError:
             # 用户按 Ctrl+C → 协程被取消，向上传播
             # async with 的 __aexit__ 会自动关闭 httpx 连接，
             # 服务端检测到连接断开后会停止生成，实现停止计费
-            log(f"[{paper_name}] Request cancelled.")
+            log(f"[{paper_name}] Call 1 cancelled.")
             raise
         except Exception as e:
-            log(f"[{paper_name}] ERROR: {e}")
+            log(f"[{paper_name}] Call 1 ERROR: {e}")
             error_path = OUTPUT_DIR / f"{paper_name}.error.txt"
             with open(error_path, "w") as f:
-                f.write(f"Error: {e}\n")
+                f.write(f"Call 1 Error: {e}\n")
+            return  # Call 1 失败则不再执行 Call 2
+
+        # ── 调用间延迟 ──────────────────────────────────────────────
+        await asyncio.sleep(INTER_CALL_DELAY)
+
+        # ── Call 2: 前置任务 + 问题二~五（分析与评判）────────────────
+        prompt2 = build_call2_prompt(paper_text, include_translation=include_translation)
+        trans_status = "on" if include_translation else "off"
+        log(f"[{paper_name}] Call 2/2: analysis (trans={trans_status})...")
+        try:
+            result2 = await call_api(client, prompt2)
+            log(f"[{paper_name}] Call 2 done ({len(result2)} chars)")
+
+            with open(md_path, "a", encoding="utf-8") as f:
+                f.write("\n\n---\n\n")
+                f.write(result2)
+            log(f"[{paper_name}] Saved to {md_path.name}")
+
+        except asyncio.CancelledError:
+            log(f"[{paper_name}] Call 2 cancelled.")
+            raise
+        except Exception as e:
+            log(f"[{paper_name}] Call 2 ERROR: {e}")
+            error_path = OUTPUT_DIR / f"{paper_name}.error.txt"
+            with open(error_path, "w") as f:
+                f.write(f"Call 2 Error (Call 1 succeeded): {e}\n")
+            # .md 文件只包含 Call 1 的部分结果
+            # _is_md_complete 检测到缺少 "问题二" 会跳过，下次运行会重新处理
 
 
-async def main_async():
+async def main_async(include_translation: bool = False):
     """
     主异步入口：
         1. 扫描待处理的 .txt 文件
         2. 为每篇论文创建一个 asyncio Task，各 Task 错峰启动
         3. 通过 asyncio.gather 并发等待所有 Task 完成
         4. Ctrl+C 时优雅取消所有 Task
+
+    参数：
+        include_translation: 是否在 Call 2 中输出英文翻译
     """
     if not API_KEY:
         print("Error: ANTHROPIC_AUTH_TOKEN not set", flush=True)
@@ -340,7 +271,9 @@ async def main_async():
 
     print(f"Using API: {BASE_URL}")
     print(f"Using model: {MODEL}")
-    print(f"Stagger delay between calls: {STAGGER_DELAY}s\n")
+    print(f"Stagger delay between calls: {STAGGER_DELAY}s")
+    print(f"Inter-call delay: {INTER_CALL_DELAY}s")
+    print(f"English translation: {'ON' if include_translation else 'OFF'}\n")
 
     # 扫描所有 .txt 文件
     txt_files = sorted(INPUT_DIR.glob("*.txt"))
@@ -348,11 +281,11 @@ async def main_async():
         print(f"No .txt files found in {INPUT_DIR}")
         sys.exit(1)
 
-    # 过滤：跳过已生成 .md 的论文（断点续跑）
+    # 过滤：跳过已完整生成 .md 的论文（断点续跑）
     files_to_process = []
     for f in txt_files:
         md_path = OUTPUT_DIR / f"{f.stem}.md"
-        if md_path.exists() and md_path.stat().st_size > 1000:
+        if _is_md_complete(md_path):
             continue
         files_to_process.append(f)
 
@@ -378,7 +311,10 @@ async def main_async():
     tasks = []
     for i, txt_path in enumerate(files_to_process):
         delay = i * STAGGER_DELAY
-        task = asyncio.create_task(process_paper(txt_path, delay), name=txt_path.stem)
+        task = asyncio.create_task(
+            process_paper(txt_path, delay, include_translation=include_translation),
+            name=txt_path.stem,
+        )
         tasks.append(task)
 
     try:
@@ -411,8 +347,19 @@ def main():
     KeyboardInterrupt（Ctrl+C）会在 main_async 内部被 CancelledError 捕获，
     外部这个 try/except 是兜底保护。
     """
+    parser = argparse.ArgumentParser(
+        description="Process academic papers using DeepSeek API (2-call pipeline)"
+    )
+    parser.add_argument(
+        "--trans",
+        action="store_true",
+        default=False,
+        help="Include English translations in the analysis output",
+    )
+    args = parser.parse_args()
+
     try:
-        asyncio.run(main_async())
+        asyncio.run(main_async(include_translation=args.trans))
     except KeyboardInterrupt:
         print("\nScript terminated by user.", flush=True)
 
